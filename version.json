@@ -1,6 +1,6 @@
 {
     "system_name": "Hongda Biz",
-    "version": "1.0.41",
-    "description": "Hongda Biz v1.0.41 - InventoryPrintModal ReferenceError Fix",
-    "date": "2026-02-03"
+    "version": "1.0.42",
+    "description": "매출전표 견적서 인쇄 및 이미지 복사 추가",
+    "date": "2026-12-08"
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useCallback, useMemo, useRef, memo } from 'react';
+import React, { useEffect, useCallback, useMemo, useRef, useState, memo } from 'react';
 import { createPortal } from 'react-dom';
 import { tradeAPI, companyAPI, productAPI, paymentAPI, settingsAPI, warehousesAPI, companyInfoAPI, purchaseInventoryAPI, matchingAPI } from '../services/api';
 import { formatLocalDate, formatNumber, formatCurrency, fs } from '../utils/tradePanelUtils';
@@ -36,6 +36,7 @@ function TradePanel({
   timestamp // 리로드 트리거용
 }) {
   const isPurchase = tradeType === 'PURCHASE';
+  const [quotation, setQuotation] = useState(null);
 
   // ========================================
   // [Phase 6] useTradePanelState Hook에서 모든 상태 가져오기
@@ -1229,6 +1230,56 @@ function TradePanel({
     setMaster(prev => ({ ...prev, total_amount: totalAmount }));
   }, [totalAmount]);
 
+  const handleQuotation = () => {
+    if (!master.company_id) {
+      showModal('warning', '견적서 출력', '거래처를 선택하세요.');
+      return;
+    }
+
+    const quotationDetails = [];
+    for (const [index, detail] of details.entries()) {
+      const quantityText = String(detail.quantity ?? '').trim();
+      const priceText = String(detail.unit_price ?? '').trim();
+      if (!detail.product_id && !quantityText && !priceText && !detail.notes?.trim()) continue;
+
+      const quantity = Number(quantityText);
+      const missing = [];
+      if (!detail.product_id) missing.push('품목');
+      if (!Number.isFinite(quantity) || quantity === 0) missing.push('수량');
+      if (!priceText || !Number.isFinite(Number(priceText))) missing.push('단가');
+      if (missing.length > 0) {
+        showModal('warning', '견적서 출력', `${index + 1}행에 ${missing.join('·')} 입력이 필요합니다.`);
+        return;
+      }
+
+      const product = products.find(item => String(item.id) === String(detail.product_id));
+      const savedProductUnchanged = detail.id && initialData?.details.some(item =>
+        item.id === detail.id && String(item.product_id) === String(detail.product_id)
+      );
+      const useLineSpec = savedProductUnchanged || detail.inventory_id || !product;
+      quotationDetails.push({
+        ...detail,
+        product_name: useLineSpec ? (detail.product_name || product?.product_name) : product.product_name,
+        product_weight: useLineSpec ? (detail.product_weight ?? product?.weight) : product.weight,
+        weight_unit: useLineSpec ? (detail.weight_unit || detail.product_weight_unit || product?.weight_unit) : product.weight_unit,
+        grade: useLineSpec ? (detail.grade ?? product?.grade) : product.grade
+      });
+    }
+
+    if (quotationDetails.length === 0) {
+      showModal('warning', '견적서 출력', '품목과 수량을 입력하세요.');
+      return;
+    }
+
+    const company = companies.find(item => String(item.id) === String(master.company_id));
+    setQuotation({
+      trade_type: tradeType,
+      trade_date: master.trade_date,
+      company_name: company?.company_name || master.company_name,
+      details: quotationDetails
+    });
+  };
+
   // 저장
   const handleSave = async (shouldPrint = false) => {
     if (isSaving.current) return;
@@ -1562,6 +1613,12 @@ function TradePanel({
     return <div className="loading" style={{ padding: '2rem', textAlign: 'center' }}>로딩 중...</div>;
   }
 
+  const quotationButton = tradeType === 'SALE' && (
+    <button type="button" className="btn btn-secondary btn-sm btn-custom" onClick={handleQuotation}>
+      견적서
+    </button>
+  );
+
   // fs 함수는 ../utils/tradePanelUtils.js로 분리됨
 
   return (
@@ -1655,6 +1712,7 @@ function TradePanel({
               </button>
               {isViewMode ? (
                 <>
+                  {quotationButton}
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm btn-custom"
@@ -1695,6 +1753,7 @@ function TradePanel({
                   >
                     {isEdit ? '수정' : '저장'}
                   </button>
+                  {quotationButton}
                   <button
                     type="button"
                     className={`btn btn-success btn-sm btn-custom btn-save-print ${hasChanges ? 'is-dirty' : ''}`}
@@ -3152,6 +3211,9 @@ function TradePanel({
         companyName={companies.find(c => c.id === master.company_id)?.company_name}
         onSelect={handlePurchaseLink}
       />
+      {quotation && (
+        <TradePrintModal isOpen onClose={() => setQuotation(null)} quotation={quotation} />
+      )}
     </div >
   );
 }

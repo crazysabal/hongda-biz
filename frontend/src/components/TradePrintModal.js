@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import html2canvas from 'html2canvas';
 import { tradeAPI, companyInfoAPI, paymentAPI } from '../services/api';
@@ -50,12 +50,107 @@ const formatProductName = (detail) => {
   return parts.join(' ');
 };
 
-function TradePrintModal({ isOpen, onClose, tradeId }) {
-  const [loading, setLoading] = useState(false);
-  const [trade, setTrade] = useState(null);
+const QUOTATION_ROWS_PER_PAGE = 25;
+
+const splitProducerRow = (row, availableHeight) => {
+  const text = row.cells[2].firstChild;
+  if (!text || text.nodeType !== Node.TEXT_NODE) return null;
+
+  const original = text.data;
+  const characters = Array.from(original);
+  const parts = [];
+
+  try {
+    let start = 0;
+    while (start < characters.length) {
+      let low = start + 1;
+      let high = characters.length;
+      let end = start;
+      let height = 0;
+
+      // 실제 표에서 이 페이지에 들어가는 가장 긴 생산자 텍스트를 찾는다.
+      while (low <= high) {
+        const middle = Math.floor((low + high) / 2);
+        text.data = characters.slice(start, middle).join('');
+        const candidateHeight = row.getBoundingClientRect().height;
+        if (candidateHeight <= availableHeight) {
+          end = middle;
+          height = candidateHeight;
+          low = middle + 1;
+        } else {
+          high = middle - 1;
+        }
+      }
+
+      if (end === start) return null;
+      parts.push({ producer: characters.slice(start, end).join(''), height });
+      start = end;
+    }
+  } finally {
+    text.data = original;
+  }
+
+  return parts.length ? parts : null;
+};
+
+const measureQuotationPages = (sheet) => {
+  const half = sheet.querySelector('.print-half');
+  const body = half.querySelector('.items-table tbody');
+  const rows = Array.from(body.rows);
+  const blankRowHeight = rows.pop().getBoundingClientRect().height;
+  const availableHeight = sheet.getBoundingClientRect().bottom - body.getBoundingClientRect().top
+    - parseFloat(getComputedStyle(half).paddingBottom) - 2;
+  if (availableHeight < blankRowHeight) return null;
+
+  const pages = [];
+  let pageRows = [];
+  let usedHeight = 0;
+
+  const finishPage = () => {
+    const openRows = QUOTATION_ROWS_PER_PAGE - pageRows.length;
+    const fittingRows = Math.floor((availableHeight - usedHeight) / blankRowHeight);
+    pages.push({ rows: pageRows, blankRows: Math.max(0, Math.min(openRows, fittingRows)) });
+    pageRows = [];
+    usedHeight = 0;
+  };
+
+  const appendRow = (row, height) => {
+    if (pageRows.length > 0 && (pageRows.length === QUOTATION_ROWS_PER_PAGE || usedHeight + height > availableHeight)) {
+      finishPage();
+    }
+    pageRows.push(row);
+    usedHeight += height;
+  };
+
+  for (const [index, row] of rows.entries()) {
+    const rowHeight = row.getBoundingClientRect().height;
+    if (rowHeight <= availableHeight) {
+      appendRow({ index }, rowHeight);
+      continue;
+    }
+
+    const parts = splitProducerRow(row, availableHeight);
+    if (!parts) return null;
+    parts.forEach(({ producer, height }, partIndex) => {
+      if (partIndex > 0) finishPage();
+      appendRow({ index, producer, continued: partIndex > 0 }, height);
+    });
+  }
+
+  finishPage();
+  return pages;
+};
+
+function TradePrintModal({ isOpen, onClose, tradeId, quotation }) {
+  const isQuotation = Boolean(quotation);
+  const [loading, setLoading] = useState(isQuotation);
+  const [savedTrade, setSavedTrade] = useState(null);
+  const trade = quotation ?? savedTrade;
   const [companyInfo, setCompanyInfo] = useState(null);
   const [companySummary, setCompanySummary] = useState(null);
+  const [quotationLayout, setQuotationLayout] = useState(null);
   const [error, setError] = useState(null);
+  const previewError = error || quotationLayout?.error;
   const [confirmModal, setConfirmModal] = useState({
     isOpen: false,
     type: 'warning',
@@ -77,6 +172,7 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
 
   const printRef = useRef(null);
   const previewRef = useRef(null);
+  const quotationMeasureRef = useRef(null);
   const { handleMouseDown, draggableStyle } = useModalDraggable(isOpen);
 
   // 줌 레벨 저장
@@ -86,16 +182,22 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
 
   // 전표 상세 조회
   useEffect(() => {
-    if (isOpen && tradeId) {
+    if (isOpen && (tradeId || quotation)) {
       loadData();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, tradeId]);
+  }, [isOpen, tradeId, quotation]);
 
   const loadData = async () => {
     try {
       setLoading(true);
       setError(null);
+
+      if (isQuotation) {
+        const response = await companyInfoAPI.get();
+        setCompanyInfo(response.data.data);
+        return;
+      }
 
       // 전표 정보와 본사 정보 동시 로드
       const [tradeRes, companyRes] = await Promise.all([
@@ -105,7 +207,7 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
 
       const { master, details } = tradeRes.data.data;
       const tradeData = { ...master, details };
-      setTrade(tradeData);
+      setSavedTrade(tradeData);
       setCompanyInfo(companyRes.data.data);
 
       // 거래처 잔고 정보 로드
@@ -124,7 +226,7 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
       }
     } catch (err) {
       console.error('전표 조회 오류:', err);
-      setError('전표 정보를 불러오는데 실패했습니다.');
+      setError(isQuotation ? '공급자 정보를 불러오지 못했습니다.' : '전표 정보를 불러오는데 실패했습니다.');
     } finally {
       setLoading(false);
     }
@@ -154,6 +256,13 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
       document.body.style.overflow = 'unset';
     };
   }, [isOpen]);
+
+  useLayoutEffect(() => {
+    if (quotationMeasureRef.current) {
+      const pages = measureQuotationPages(quotationMeasureRef.current);
+      setQuotationLayout({ pages, error: pages ? null : '일부 내용이 A4에 들어가지 않습니다. 상호, 주소 또는 품목 내용을 확인하세요.' });
+    }
+  }, [isOpen, quotation, companyInfo, loading]);
 
   if (!isOpen) return null;
 
@@ -269,10 +378,30 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
     .header-right-box tr:last-child td {
       border-bottom: none;
     }
+    .quotation-header {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) max-content minmax(0, 1fr);
+    }
+    .quotation-header .header-left-box,
+    .quotation-header .header-right-box {
+      min-width: 0;
+    }
+    .quotation-header table {
+      table-layout: fixed;
+    }
+    .quotation-header td {
+      overflow-wrap: anywhere;
+    }
     .items-table {
       width: 100%;
       border-collapse: collapse;
       margin-top: 0;
+    }
+    .quotation-items-table {
+      table-layout: fixed;
+    }
+    .quotation-items-table td {
+      overflow-wrap: anywhere;
     }
     .items-table th, .items-table td {
       border: 1px solid #000;
@@ -381,7 +510,7 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
   // (Removed duplicate helpers: formatCurrency, formatNumber)
 
   const isSale = trade?.trade_type === 'SALE';
-  const documentTitle = isSale ? '거래명세서' : '매입명세서';
+  const documentTitle = isQuotation ? '견적서' : isSale ? '거래명세서' : '매입명세서';
 
   // 공급받는자 / 공급자 정보 설정
   const supplier = isSale ? companyInfo : {
@@ -413,11 +542,22 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
     const wrapperHeight = hasAddress2 ? '200mm' : '195mm';
 
     const printWindow = window.open('', '_blank');
+    if (!printWindow) {
+      setConfirmModal({
+        isOpen: true,
+        type: 'warning',
+        title: '인쇄 창을 열 수 없습니다',
+        message: '브라우저에서 이 사이트의 팝업을 허용한 후 다시 인쇄하세요.',
+        onConfirm: () => setConfirmModal(prev => ({ ...prev, isOpen: false }))
+      });
+      return;
+    }
+
     printWindow.document.write(`
       <!DOCTYPE html>
       <html>
         <head>
-          <title>거래명세서 - ${trade?.trade_number || ''}</title>
+          <title>${isQuotation ? documentTitle : `거래명세서 - ${trade?.trade_number || ''}`}</title>
           <style>
             @page {
               size: A4 landscape;
@@ -571,18 +711,18 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
   const previousPlusTodayTotal = previousBalance + todayTotal;
   const finalBalance = companySummary?.final_balance || 0;
 
-  // 페이지당 품목 수
-  const ITEMS_PER_PAGE = 20;
-
-  // 품목을 페이지별로 나누기
+  const itemsPerPage = isQuotation ? QUOTATION_ROWS_PER_PAGE : 20;
   const details = trade?.details || [];
-  const totalPages = Math.max(1, Math.ceil(details.length / ITEMS_PER_PAGE));
-
-  const getPageItems = (pageNumber) => {
-    const start = (pageNumber - 1) * ITEMS_PER_PAGE;
-    const end = start + ITEMS_PER_PAGE;
-    return details.slice(start, end);
-  };
+  const pages = (isQuotation && quotationLayout?.pages) || Array.from(
+    { length: Math.max(1, Math.ceil(details.length / itemsPerPage)) },
+    (_, index) => {
+      const startIndex = index * itemsPerPage;
+      const endIndex = Math.min(startIndex + itemsPerPage, details.length);
+      const rows = Array.from({ length: endIndex - startIndex }, (_, rowIndex) => ({ index: startIndex + rowIndex }));
+      return { rows, blankRows: itemsPerPage - rows.length };
+    }
+  );
+  const totalPages = pages.length;
 
   // 보관용 텍스트 결정 함수
   const getSubtitle = (position) => {
@@ -596,14 +736,13 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
   };
 
   // 한쪽 면 컨텐츠 렌더링 (페이지 지원)
-  const renderHalfContent = (position = 'left', pageNumber = 1, isLastPage = true) => {
-    const pageItems = getPageItems(pageNumber);
-    const startIndex = (pageNumber - 1) * ITEMS_PER_PAGE;
+  const renderHalfContent = (position, pageNumber, { rows, blankRows }) => {
+    const isLastPage = pageNumber === totalPages;
 
     return (
       <div className="print-half">
         {/* 새로운 상단 헤더 */}
-        <div className="new-header">
+        <div className={isQuotation ? 'new-header quotation-header' : 'new-header'}>
           {/* 왼쪽 박스: 거래처, 발행일, 페이지 */}
           <div className="header-left-box">
             <table>
@@ -613,7 +752,7 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
                   <td style={{ fontSize: '11pt' }}>{receiver?.company_name || '-'}</td>
                 </tr>
                 <tr>
-                  <th>거래일</th>
+                  <th>{isQuotation ? '견적일' : '거래일'}</th>
                   <td>{trade?.trade_date ? trade.trade_date.split('T')[0].replace(/-/g, '-') : '-'}</td>
                 </tr>
                 <tr>
@@ -659,30 +798,39 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
         </div>
 
         {/* 품목 목록 */}
-        <table className="items-table">
+        <table className={isQuotation ? 'items-table quotation-items-table' : 'items-table'}>
           <thead>
             <tr>
               <th style={{ width: '25px' }}>No</th>
               <th style={{ width: '180px' }}>품목명</th>
+              {isQuotation && <th style={{ width: '100px' }}>생산자</th>}
               <th style={{ width: '45px' }}>수량</th>
               <th style={{ width: '60px' }}>단가</th>
-              <th style={{ width: '75px' }}>금액</th>
+              {!isQuotation && <th style={{ width: '75px' }}>금액</th>}
               <th>비고</th>
             </tr>
           </thead>
           <tbody>
-            {pageItems.map((detail, index) => (
-              <tr key={detail.id || index}>
-                <td>{startIndex + index + 1}</td>
-                <td className="text-left">{formatProductName(detail)}</td>
-                <td className="text-right">{formatNumber(detail.quantity)}</td>
-                <td className="text-right">{formatCurrency(detail.unit_price)}</td>
-                <td className="text-right">{formatCurrency(detail.supply_amount || (detail.quantity * detail.unit_price))}</td>
-                <td className="text-left" style={{ fontSize: '9pt', whiteSpace: 'pre-wrap' }}>{detail.notes || ''}</td>
-              </tr>
-            ))}
-            {/* 빈 행 추가 (A4 용지에 맞게 총 20행 유지) */}
-            {Array.from({ length: Math.max(0, ITEMS_PER_PAGE - pageItems.length) }).map((_, index) => (
+            {rows.map(({ index, producer, continued }) => {
+              const detail = details[index];
+              return (
+                <tr key={index}>
+                  <td>{index + 1}</td>
+                  <td className="text-left">{formatProductName(detail)}</td>
+                  {isQuotation && (
+                    <td className="text-left" style={{ fontSize: '9pt', whiteSpace: 'pre-wrap' }}>{producer ?? (detail.notes || '')}</td>
+                  )}
+                  <td className="text-right">{continued ? '' : formatNumber(detail.quantity)}</td>
+                  <td className="text-right">{continued ? '' : formatCurrency(detail.unit_price)}</td>
+                  {!isQuotation && (
+                    <td className="text-right">{formatCurrency(detail.supply_amount || (detail.quantity * detail.unit_price))}</td>
+                  )}
+                  <td className="text-left" style={{ fontSize: '9pt', whiteSpace: 'pre-wrap' }}>{isQuotation ? '' : (detail.notes || '')}</td>
+                </tr>
+              );
+            })}
+            {/* A4 인쇄용 빈 품목 행 */}
+            {Array.from({ length: blankRows }).map((_, index) => (
               <tr key={`empty-${index}`}>
                 <td>&nbsp;</td>
                 <td></td>
@@ -695,72 +843,74 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
           </tbody>
         </table>
 
-        {/* 하단: 비고 + 잔고 정보 */}
-        <div className="footer-section">
-          {/* 비고 (좌측) */}
-          <div className="notes-section">
-            <div className="notes-title">비고</div>
-            <div className="notes-content">{isLastPage ? (trade?.notes || '') : ''}</div>
-          </div>
+        {!isQuotation && (
+          <>
+            {/* 하단: 비고 + 잔고 정보 */}
+            <div className="footer-section">
+              <div className="notes-section">
+                <div className="notes-title">비고</div>
+                <div className="notes-content">{isLastPage ? (trade?.notes || '') : ''}</div>
+              </div>
 
-          {/* 잔고 정보 (우측, 세로) - 마지막 페이지에만 표시 */}
-          <div className="balance-section">
-            <table className="balance-table-vertical">
-              <tbody>
-                <tr>
-                  <th>금일합계</th>
-                  <td>{isLastPage ? formatCurrency(todayTotal) : ''}</td>
-                </tr>
-                <tr>
-                  <th>전 잔 금</th>
-                  <td>{isLastPage ? formatCurrency(previousBalance) : ''}</td>
-                </tr>
-                <tr>
-                  <th>합계금액</th>
-                  <td>{isLastPage ? formatCurrency(previousPlusTodayTotal) : ''}</td>
-                </tr>
-                <tr>
-                  <th>
-                    {(() => {
-                      const cash = companySummary?.cash_payment || 0;
-                      const bank = companySummary?.bank_payment || 0;
-                      const label = isSale ? '입금' : '출금';
-                      if (cash > 0 && bank > 0) return label;
-                      if (cash > 0) return `현금${label}`;
-                      if (bank > 0) return `통장${label}`;
-                      return label;
-                    })()}
-                  </th>
-                  <td>{isLastPage ? formatCurrency(companySummary?.today_payment || 0) : ''}</td>
-                </tr>
-                <tr className="balance-row">
-                  <th>잔 액</th>
-                  <td className="balance-amount">{isLastPage ? formatCurrency(finalBalance) : ''}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
+              <div className="balance-section">
+                <table className="balance-table-vertical">
+                  <tbody>
+                    <tr>
+                      <th>금일합계</th>
+                      <td>{isLastPage ? formatCurrency(todayTotal) : ''}</td>
+                    </tr>
+                    <tr>
+                      <th>전 잔 금</th>
+                      <td>{isLastPage ? formatCurrency(previousBalance) : ''}</td>
+                    </tr>
+                    <tr>
+                      <th>합계금액</th>
+                      <td>{isLastPage ? formatCurrency(previousPlusTodayTotal) : ''}</td>
+                    </tr>
+                    <tr>
+                      <th>
+                        {(() => {
+                          const cash = companySummary?.cash_payment || 0;
+                          const bank = companySummary?.bank_payment || 0;
+                          const label = isSale ? '입금' : '출금';
+                          if (cash > 0 && bank > 0) return label;
+                          if (cash > 0) return `현금${label}`;
+                          if (bank > 0) return `통장${label}`;
+                          return label;
+                        })()}
+                      </th>
+                      <td>{isLastPage ? formatCurrency(companySummary?.today_payment || 0) : ''}</td>
+                    </tr>
+                    <tr className="balance-row">
+                      <th>잔 액</th>
+                      <td className="balance-amount">{isLastPage ? formatCurrency(finalBalance) : ''}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
 
-        {/* 하단 정보: 계좌정보 + 전표번호 + 저장 시각 - 모든 페이지에 표시 */}
-        <div className="bottom-info">
-          <div className="account-info">
-            {companyInfo?.bank_name && companyInfo?.account_number ? (
-              <>
-                {companyInfo.bank_name} {companyInfo.account_number}
-                {companyInfo.account_holder ? ` ${companyInfo.account_holder}` : ''}
-              </>
-            ) : ''}
-          </div>
-          <div className="trade-number-info">
-            {trade?.trade_number || ''}
-          </div>
-          <div className="saved-time">
-            {trade?.updated_at || trade?.created_at ? (
-              formatDateTime(trade.updated_at || trade.created_at)
-            ) : ''}
-          </div>
-        </div>
+            {/* 하단 정보: 계좌정보 + 전표번호 + 저장 시각 - 모든 페이지에 표시 */}
+            <div className="bottom-info">
+              <div className="account-info">
+                {companyInfo?.bank_name && companyInfo?.account_number ? (
+                  <>
+                    {companyInfo.bank_name} {companyInfo.account_number}
+                    {companyInfo.account_holder ? ` ${companyInfo.account_holder}` : ''}
+                  </>
+                ) : ''}
+              </div>
+              <div className="trade-number-info">
+                {trade?.trade_number || ''}
+              </div>
+              <div className="saved-time">
+                {trade?.updated_at || trade?.created_at ? (
+                  formatDateTime(trade.updated_at || trade.created_at)
+                ) : ''}
+              </div>
+            </div>
+          </>
+        )}
       </div>
     );
   };
@@ -812,7 +962,7 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
           }}
         >
           <h2 style={{ margin: 0, fontSize: '1.25rem', color: '#1e293b', pointerEvents: 'none' }}>
-            🖨️ 전표 출력 미리보기
+            🖨️ {isQuotation ? '견적서' : '전표'} 출력 미리보기
           </h2>
           <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', pointerEvents: 'auto' }}>
             {/* 확대/축소 컨트롤 */}
@@ -874,6 +1024,7 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
             </div>
             <button
               onClick={handleCopy}
+              disabled={loading || Boolean(previewError) || !trade}
               style={{
                 padding: '0.5rem 1rem',
                 backgroundColor: '#10b981',
@@ -892,6 +1043,7 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
             </button>
             <button
               onClick={handlePrint}
+              disabled={loading || Boolean(previewError) || !trade}
               style={{
                 padding: '0.5rem 1rem',
                 backgroundColor: '#3b82f6',
@@ -934,18 +1086,32 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
             <div style={{ textAlign: 'center', padding: '3rem', color: '#64748b' }}>
               불러오는 중...
             </div>
-          ) : error ? (
+          ) : previewError ? (
             <div style={{ textAlign: 'center', padding: '3rem', color: '#dc2626' }}>
-              {error}
+              {previewError}
             </div>
           ) : trade ? (
             <>
               {/* 공통 스타일 적용 */}
               <style>{commonStyles}</style>
 
+              {isQuotation && (
+                <div
+                  ref={quotationMeasureRef}
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute', visibility: 'hidden', pointerEvents: 'none',
+                    width: '142mm', height: '210mm', paddingTop: topMargin,
+                    boxSizing: 'border-box', overflow: 'hidden'
+                  }}
+                >
+                  {renderHalfContent('left', 1, { rows: details.map((_, index) => ({ index })), blankRows: 1 })}
+                </div>
+              )}
+
               {/* 미리보기용 (모든 페이지 표시) - A4 이등분 실제 크기 (142mm x 200mm) */}
               <div ref={previewRef} className="preview-container-for-copy" style={{ zoom: zoomLevel, transformOrigin: 'top center' }}>
-                {Array.from({ length: totalPages }).map((_, pageIndex) => (
+                {pages.map((page, pageIndex) => (
                   <div key={`preview-${pageIndex}`} style={{ marginBottom: pageIndex < totalPages - 1 ? '20px' : 0 }}>
                     {totalPages > 1 && (
                       <div style={{ textAlign: 'center', marginBottom: '5px', color: '#666', fontSize: '0.85rem', fontWeight: 'bold' }}>
@@ -964,7 +1130,7 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
                         boxSizing: 'border-box' // 패딩 포함 크기 계산
                       }}
                     >
-                      {renderHalfContent('left', pageIndex + 1, pageIndex + 1 === totalPages)}
+                      {renderHalfContent('left', pageIndex + 1, page)}
                     </div>
                   </div>
                 ))}
@@ -975,10 +1141,10 @@ function TradePrintModal({ isOpen, onClose, tradeId }) {
                 ref={printRef}
                 style={{ display: 'none' }}
               >
-                {Array.from({ length: totalPages }).map((_, pageIndex) => (
+                {pages.map((page, pageIndex) => (
                   <div className="print-wrapper" key={`page-${pageIndex}`}>
-                    {renderHalfContent('left', pageIndex + 1, pageIndex + 1 === totalPages)}
-                    {renderHalfContent('right', pageIndex + 1, pageIndex + 1 === totalPages)}
+                    {renderHalfContent('left', pageIndex + 1, page)}
+                    {renderHalfContent('right', pageIndex + 1, page)}
                   </div>
                 ))}
               </div>
